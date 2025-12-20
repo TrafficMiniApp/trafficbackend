@@ -4,7 +4,7 @@ const cors = require("cors");
 const { TonClient, Address, beginCell } = require("ton");
 
 const app = express();
-const port = 3000;
+const port = 10000;
 
 // === CONFIG ===
 const TONCENTER_API_KEY = process.env.TONCENTER_API_KEY || "b447478aa9262a6df50f1e50ec97e9f6b4058b27d92466efa75fa3caa26296e1"; // добавь свой ключ
