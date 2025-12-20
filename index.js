@@ -1,15 +1,21 @@
 // index.js (CommonJS)
 const express = require("express");
-const cors = require("cors");
+const cors = require("cors"); // Импорт CORS
 const { TonClient, Address, beginCell } = require("ton");
 
 const app = express();
-const port = 10000;
+
+// === КРИТИЧЕСКИ ВАЖНО: Используем порт от Render ===
+const port = process.env.PORT || 10000;
+
+// === ВАЖНО: Активируем CORS для фронтенда ===
+app.use(cors()); // Разрешаем запросы с любого домена
 
 // === CONFIG ===
-const TONCENTER_API_KEY = process.env.TONCENTER_API_KEY || "b447478aa9262a6df50f1e50ec97e9f6b4058b27d92466efa75fa3caa26296e1"; // добавь свой ключ
-const TRF_MASTER = "kQDlNcgfkhEjC3On2d9oSxcGSc4sODkBKqfltQxd4YXapBJe"; // твой Jetton master (testnet)
-const JETTON_DECIMALS = 9; // minter.ton.org обычно минтит с 9 знаками
+// API-ключ лучше хранить в переменных окружения Render
+const TONCENTER_API_KEY = process.env.TONCENTER_API_KEY || "b447478aa9262a6df50f1e50ec97e9f6b4058b27d92466efa75fa3caa26296e1";
+const TRF_MASTER = "kQDlNcgfkhEjC3On2d9oSxcGSc4sODkBKqfltQxd4YXapBJe";
+const JETTON_DECIMALS = 9;
 
 // === CLIENT (TESTNET) ===
 const client = new TonClient({
@@ -19,10 +25,9 @@ const client = new TonClient({
 
 // ===== helpers =====
 function formatUnits(bigint, decimals = 9) {
-  // bigint -> строка с точкой, без использования Number (чтобы не ловить BigInt ошибки)
   const s = bigint.toString();
   if (decimals === 0) return s;
-  if (s.length <= decimals) return "0." + s.padStart(decimals + 1, "0").slice(1);
+  if (s.length <= decimals) return "0." + s.padStart(decimals, "0");
   const i = s.length - decimals;
   return s.slice(0, i) + "." + s.slice(i);
 }
@@ -33,9 +38,9 @@ function friendlyAll(addr) {
   let a;
   try {
     if (typeof addr === "string") {
-      a = Address.parseFriendly(addr).address; // ✅ тут используем parseFriendly
+      a = Address.parseFriendly(addr).address;
     } else if (addr.toFriendly) {
-      a = addr; // уже Address
+      a = addr;
     } else if (addr.address) {
       a = Address.parseFriendly(addr.address).address;
     } else {
@@ -54,20 +59,38 @@ function friendlyAll(addr) {
   };
 }
 
-
 // ===== API =====
-app.get("/balance/:address", async (req, res) => {
+// Корневой маршрут для проверки работы сервера
+app.get("/", (req, res) => {
+  res.json({
+    message: "TON TRF Balance API is running",
+    endpoints: {
+      getBalance: "GET /wallet/balance/:address",
+      example: "GET /wallet/balance/EQD4... (testnet only)"
+    }
+  });
+});
+
+// ВАЖНО: Используем /wallet/balance для совместимости с фронтендом
+app.get("/wallet/balance", async (req, res) => {
   try {
-    const userAddr = Address.parse(req.params.address);
+    const addressParam = req.query.address;
+    
+    if (!addressParam) {
+      return res.status(400).json({ 
+        error: "Address parameter is required", 
+        example: "/wallet/balance?address=EQD..." 
+      });
+    }
+
+    const userAddr = Address.parse(addressParam);
 
     // 1) Баланс TON
-    const tonBalance = await client.getBalance(userAddr); // BigInt
+    const tonBalance = await client.getBalance(userAddr);
     const ton = formatUnits(tonBalance, 9);
 
-    // 2) Адрес jetton-кошелька и баланс TRF
-    let jettonWalletAddr = null;
+    // 2) Баланс TRF
     let trfRaw = 0n;
-
     try {
       const result = await client.runMethod(
         Address.parse(TRF_MASTER),
@@ -75,33 +98,61 @@ app.get("/balance/:address", async (req, res) => {
         [{ type: "slice", cell: beginCell().storeAddress(userAddr).endCell() }]
       );
 
-      jettonWalletAddr = result.stack.readAddress();
-      console.log("🔎 Jetton wallet (calc) =>", jettonWalletAddr.toString());
+      const jettonWalletAddr = result.stack.readAddress();
 
-      // get_wallet_data: (balance, owner, master, wallet_code)
       const w = await client.runMethod(jettonWalletAddr, "get_wallet_data");
       trfRaw = w.stack.readBigNumber();
     } catch (e) {
-      console.warn("⚠️ Не удалось получить jetton-кошелёк для:", userAddr.toString(), e.message || e);
+      console.warn("⚠️ TRF balance not found for:", userAddr.toString(), e.message);
+    }
+
+    const trf = formatUnits(trfRaw, JETTON_DECIMALS);
+
+    // Формат ответа, который ожидает фронтенд (упрощённый)
+    res.json({
+      result: parseFloat(trf), // Только число для фронтенда
+      fullData: { // Расширенные данные для отладки
+        tonBalance: ton,
+        trfBalance: trf,
+        address: userAddr.toString(),
+        addressFormats: friendlyAll(userAddr)
+      }
+    });
+  } catch (err) {
+    console.error("❌ Ошибка /wallet/balance:", err.message);
+    res.status(500).json({ 
+      error: "Failed to get balance", 
+      details: err.message 
+    });
+  }
+});
+
+// Старый маршрут для обратной совместимости
+app.get("/balance/:address", async (req, res) => {
+  try {
+    const userAddr = Address.parse(req.params.address);
+    const tonBalance = await client.getBalance(userAddr);
+    const ton = formatUnits(tonBalance, 9);
+
+    let trfRaw = 0n;
+    try {
+      const result = await client.runMethod(
+        Address.parse(TRF_MASTER),
+        "get_wallet_address",
+        [{ type: "slice", cell: beginCell().storeAddress(userAddr).endCell() }]
+      );
+      const jettonWalletAddr = result.stack.readAddress();
+      const w = await client.runMethod(jettonWalletAddr, "get_wallet_data");
+      trfRaw = w.stack.readBigNumber();
+    } catch (e) {
+      console.warn("⚠️ TRF balance not found:", e.message);
     }
 
     const trf = formatUnits(trfRaw, JETTON_DECIMALS);
 
     res.json({
-      user: {
-        input: req.params.address,
-        address: friendlyAll(userAddr)
-      },
-      jetton: {
-        master: friendlyAll(Address.parse(TRF_MASTER)),
-        wallet: jettonWalletAddr ? friendlyAll(jettonWalletAddr) : null
-      },
-      balances: {
-        ton,             // строка, например "2.668097431"
-        tonRaw: tonBalance.toString(),   // "сырые" нанотоны
-        trf,             // строка в человеческом виде, с decimals
-        trfRaw: trfRaw.toString()        // "сырые" нанодоли токена
-      }
+      result: parseFloat(trf),
+      balances: { ton, trf }
     });
   } catch (err) {
     console.error("❌ Ошибка /balance:", err);
@@ -110,8 +161,12 @@ app.get("/balance/:address", async (req, res) => {
 });
 
 app.listen(port, () => {
-  console.log(`🚀 Backend запущен на http://localhost:${port}`);
-  if (!TONCENTER_API_KEY) {
-    console.log("ℹ️ Рекомендуется указать TONCENTER_API_KEY, иначе возможен лимит 429.");
+  console.log(`🚀 Backend запущен на порту ${port}`); // Важно: без localhost
+  
+  if (!process.env.TONCENTER_API_KEY) {
+    console.log("⚠️  ВНИМАНИЕ: Используется публичный API-ключ, возможны лимиты запросов");
+    console.log("ℹ️  Добавьте TONCENTER_API_KEY в переменные окружения Render для стабильной работы");
   }
+  
+  console.log(`📡 Доступен по адресу: https://trafficbackend-vhqy.onrender.com`);
 });
